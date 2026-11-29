@@ -2,10 +2,46 @@ name: Build Portable Windows Runtime
 
 on:
   workflow_dispatch:
+    inputs:
+      arch:
+        description: Target architecture
+        type: choice
+        options: [amd64, x86, both]
+        default: amd64
+      games:
+        description: Games to build (comma-separated)
+        type: string
+        default: hl2,episodic,hl2mp,cstrike,portal
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-windows-amd64:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        shell: bash
+        run: |
+          case "${{ inputs.arch }}" in
+            amd64) echo 'matrix={"include":[{"arch":"amd64","flags":"-8"}]}' >> "$GITHUB_OUTPUT" ;;
+            x86)   echo 'matrix={"include":[{"arch":"x86","flags":""}]}' >> "$GITHUB_OUTPUT" ;;
+            *)     echo 'matrix={"include":[{"arch":"amd64","flags":"-8"},{"arch":"x86","flags":""}]}' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  build:
+    needs: setup
     runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
 
     steps:
       - name: Checkout repository with submodules
@@ -18,15 +54,43 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Configure, Build, and Install
-        shell: cmd
-        run: |
-          waf.bat configure -T release --prefix=portable_se2013 --build-games=hl1,hl2,episodic,hl2mp,dod,cstrike,portal --disable-warns
-          waf.bat build -p -v
-          waf.bat install
+      - name: Set up MSVC (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
 
-      - name: Upload Portable Runtime ZIP
+      - name: Show configure options
+        shell: cmd
+        run: python waf configure --help
+
+      - name: Configure
+        shell: cmd
+        run: >
+          python waf configure -T release ${{ matrix.flags }}
+          --prefix=install_${{ matrix.arch }}
+          "--build-games=${{ inputs.games }}"
+          --disable-warns
+
+      - name: Build
+        shell: cmd
+        run: python waf build -p -v
+
+      - name: Install
+        shell: cmd
+        run: python waf install
+
+      - name: Upload build logs on failure
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: source-engine-2013-win64
-          path: portable_se2013/
+          name: build-logs-${{ matrix.arch }}
+          path: build/config.log
+          if-no-files-found: ignore
+
+      - name: Upload portable runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-engine-2013-win-${{ matrix.arch }}
+          path: install_${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 14
